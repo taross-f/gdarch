@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "gdarch"
-version = "0.3.1"
+version = "0.4.0"
 description = "CLI tool to archive a Google Drive folder and replace it with the archive. Helps to free up Google Drive storage space by compressing rarely accessed folders while keeping them accessible."
 authors = ["Taro Furuya <taro.furuya@gmail.com>"]
 license = "MIT"
@@ -27,16 +27,16 @@ packages = [{include = "gdarch"}]
 
 [tool.poetry.dependencies]
 python = "^3.10"
-google-api-python-client = "^2.187.0"
-google-auth = "^2.15.0"
-google-auth-oauthlib = "^1.2.3"
-requests = "^2.32.5"
+google-api-python-client = "^2.204.1"
+google-auth = "^2.63.5"
+google-auth-oauthlib = "^1.5.0"
+requests = "^2.34.2"
 
 [tool.poetry.group.dev.dependencies]
-pytest = "^9.0.0"
-black = "^26.3.1"
-isort = "^7.0.0"
-pytest-cov = "^6.0.0"
+pytest = "^9.2.0"
+black = "^26.10.1"
+isort = "^9.0.2"
+pytest-cov = "^7.1.0"
 
 [build-system]
 requires = ["poetry-core"]
