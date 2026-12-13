@@ -51,7 +51,7 @@ def test_sort_key_puts_incompressible_last():
     assert sort_key("a.txt") < sort_key("a.jpg")
 
 
-def test_order_files_groups_by_class_then_extension_then_path():
+def test_order_files_groups_by_class_then_extension_then_basename():
     files = [
         entry("z.jpg"),
         entry("b.txt"),
@@ -61,8 +61,8 @@ def test_order_files_groups_by_class_then_extension_then_path():
     ]
     assert [f["relative_path"] for f in order_files(files)] == [
         "a.md",
-        "b.txt",
         "sub/a.txt",
+        "b.txt",
         "z.jpg",
         "a.zip",
     ]

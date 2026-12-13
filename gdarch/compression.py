@@ -11,6 +11,7 @@ corpora, so a claimed compression win can be reproduced offline.
 import lzma
 import os
 import posixpath
+import re
 import tarfile
 
 # Smallest sensible LZMA2 dictionary size (1 MiB).
@@ -178,12 +179,19 @@ def sort_key(relative_path):
 
     Files are grouped so that (1) everything that can still be compressed comes
     first and already-compressed blobs are appended at the end, (2) within a
-    group files of the same type sit next to each other, and (3) ties break on
+    group files of the same type sit next to each other, and (3) group numbered variants by basename before breaking ties on
     the path so sibling files stay adjacent. The first rule keeps incompressible
     payloads from being interleaved with compressible ones, which would push
     related data out of each other's match window.
     """
-    return (is_incompressible(relative_path), file_extension(relative_path), relative_path.lower())
+    basename = posixpath.basename(relative_path).lower()
+    family = re.sub(r"\d+", "#", basename)
+    return (
+        is_incompressible(relative_path),
+        file_extension(relative_path),
+        family,
+        relative_path.lower(),
+    )
 
 
 def order_files(files):
@@ -361,6 +369,10 @@ def write_files(tar, files, open_stream, log=None, deduplicate=True):
             if log:
                 log(f"  [ERROR] Error while adding file to archive: {e}")
             continue
+
+        finally:
+            if hasattr(stream, "close"):
+                stream.close()
 
         stats.files_written += 1
         stats.bytes_written += size

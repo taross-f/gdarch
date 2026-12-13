@@ -42,6 +42,8 @@ from gdarch.compression import (
     text_byte_ratio,
     write_files,
 )
+from gdarch.modes import check_path, digest, stage, tar_hashes, write_max
+from gdarch.ultra import read_ultra, write_ultra
 
 # Google Drive scope with read and write permissions
 SCOPES = ["https://www.googleapis.com/auth/drive"]
@@ -100,7 +102,7 @@ def get_drive_service(creds):
     return build("drive", "v3", credentials=creds)
 
 
-def list_files(service, folder_id, parent_path="", fields=None):
+def list_files(service, folder_id, parent_path="", fields=None, strict=False):
     """
     Recursively list all files under the specified folder_id.
     Returns a list of dictionaries with keys: id, name, mimeType, size, relative_path
@@ -122,7 +124,8 @@ def list_files(service, folder_id, parent_path="", fields=None):
                 service.files()
                 .list(
                     q=query,
-                    fields=f"nextPageToken, files({fields[0]})",
+                    fields=("incompleteSearch, " if strict else "")
+                    + f"nextPageToken, files({fields[0]})",
                     pageToken=page_token,
                     pageSize=1000,
                 )
@@ -135,12 +138,25 @@ def list_files(service, folder_id, parent_path="", fields=None):
             fields[0] = BASIC_FILE_FIELDS
             continue
 
+        if strict and response.get("incompleteSearch"):
+            raise ValueError("Incomplete Drive listing")
         for f in response.get("files", []):
+            if strict and (
+                "/" in f["name"]
+                or f["mimeType"].startswith("application/vnd.google-apps.")
+                and f["mimeType"] != "application/vnd.google-apps.folder"
+            ):
+                raise ValueError("Cannot safely archive Drive item: " + f["name"])
             file_path = posixpath.join(parent_path, f["name"])
             if f["mimeType"] == "application/vnd.google-apps.folder":
                 # Recursively process subfolders
-                results.extend(list_files(service, f["id"], file_path, fields))
+                children = list_files(service, f["id"], file_path, fields, strict)
+                if strict and not children:
+                    raise ValueError("Empty folder cannot be restored: " + file_path)
+                results.extend(children)
             else:
+                if strict and ("size" not in f or not f.get("sha256Checksum")):
+                    raise ValueError("Missing size or SHA-256: " + file_path)
                 if "size" in f:
                     f["relative_path"] = file_path
                     results.append(f)
@@ -181,14 +197,23 @@ class LimitedStream:
 
 
 def create_archive(
-    service, creds, folder_id, archive_path, max_dict_size=DEFAULT_MAX_DICT_SIZE, deduplicate=True
+    service,
+    creds,
+    folder_id,
+    archive_path,
+    max_dict_size=DEFAULT_MAX_DICT_SIZE,
+    deduplicate=True,
+    compression="standard",
+    strict=False,
 ):
     """
     Download files under the specified folder_id and create a highly compressed LZMA archive at archive_path.
     Uses maximum compression settings for best compression ratio.
     """
     print("Retrieving file list from the specified folder...")
-    files = list_files(service, folder_id)
+    files = (
+        list_files(service, folder_id, strict=True) if strict else list_files(service, folder_id)
+    )
     print("Total files to archive:", len(files))
     if not files:
         print("No files found in the specified folder.")
@@ -201,7 +226,11 @@ def create_archive(
     for f in files:
         try:
             f["size_bytes"] = int(f["size"])
+            if f["size_bytes"] < 0:
+                raise ValueError("Negative size")
         except (KeyError, ValueError, TypeError):
+            if strict or compression != "standard":
+                raise
             print("Invalid size info for file, skipping:", f.get("relative_path"))
             continue
         valid_files.append(f)
@@ -219,20 +248,22 @@ def create_archive(
     filters = build_lzma_filters(
         total_size, max_dict_size=max_dict_size, text_ratio=text_byte_ratio(files)
     )
-    print(f"Using LZMA dictionary size: {filters[0]['dict_size'] >> 20} MiB")
-    if "pb" in filters[0]:
+    if compression != "ultra":
+        print(f"Using LZMA dictionary size: {filters[0]['dict_size'] >> 20} MiB")
+    if compression != "ultra" and "pb" in filters[0]:
         print("Text-dominated payload detected: using pb=0 for a tighter context model")
 
-    try:
-        # Open tar.xz with a custom LZMA2 filter chain for maximum compression.
-        # tarfile.open does not accept custom filters, so wrap an LZMAFile and
-        # stream the tar into it.
-        xz_stream = lzma.LZMAFile(archive_path, mode="wb", format=lzma.FORMAT_XZ, filters=filters)
-        tar = tarfile.open(fileobj=xz_stream, mode="w|", format=tarfile.GNU_FORMAT)
-    except Exception as e:
-        print("Failed to create archive file:", e)
-        return False
-
+    if strict or compression != "standard":
+        paths = {f["relative_path"] for f in files}
+        for f in files:
+            check_path(f["relative_path"])
+            parent = posixpath.dirname(f["relative_path"])
+            while parent:
+                if parent in paths:
+                    raise ValueError("File conflicts with directory")
+                parent = posixpath.dirname(parent)
+        if len(paths) != len(files):
+            raise ValueError("Duplicate Drive paths")
     # Reuse a single HTTP session so all downloads share one keep-alive
     # connection (one TLS handshake instead of one per file) and set the auth
     # header once. Close the tar before the xz stream (reverse open order) so the
@@ -256,6 +287,30 @@ def create_archive(
             print("  [ERROR] Error while downloading file:", e)
             return None
 
+    if compression in ("max", "ultra"):
+        with session, tempfile.TemporaryDirectory() as root:
+            staged = stage(files, open_stream, root, deduplicate)
+            if compression == "max":
+                write_max(staged, archive_path, filters, deduplicate)
+                hashes = tar_hashes(archive_path)
+            else:
+                write_ultra(staged, archive_path, max_dict_size, deduplicate)
+                hashes = read_ultra(archive_path)
+            if hashes != {f["relative_path"]: f["sha"] for f in staged}:
+                raise ValueError("Archive verification failed")
+            return True
+
+    try:
+        # Open tar.xz with a custom LZMA2 filter chain for maximum compression.
+        # tarfile.open does not accept custom filters, so wrap an LZMAFile and
+        # stream the tar into it.
+        xz_stream = lzma.LZMAFile(archive_path, mode="wb", format=lzma.FORMAT_XZ, filters=filters)
+        tar = tarfile.open(fileobj=xz_stream, mode="w|", format=tarfile.GNU_FORMAT)
+    except Exception as e:
+        session.close()
+        print("Failed to create archive file:", e)
+        return False
+
     with xz_stream, tar, session:
         stats = write_files(tar, files, open_stream, log=print, deduplicate=deduplicate)
 
@@ -268,6 +323,8 @@ def create_archive(
     if stats.files_failed:
         print(f"Warning: {stats.files_failed} file(s) could not be archived")
 
+        if strict:
+            return False
     return True
 
 
@@ -276,7 +333,11 @@ def upload_file(service, local_file, name, parent_id):
     Upload the local file to Google Drive under the specified parent folder.
     """
     file_metadata = {"name": name, "parents": [parent_id]}
-    media = MediaFileUpload(local_file, mimetype="application/x-xz", resumable=True)
+    media = MediaFileUpload(
+        local_file,
+        mimetype="application/octet-stream" if name.endswith(".gda") else "application/x-xz",
+        resumable=True,
+    )
     file = service.files().create(body=file_metadata, media_body=media, fields="id").execute()
     return file.get("id")
 
@@ -295,7 +356,38 @@ def get_file_metadata(service, file_id):
     return service.files().get(fileId=file_id, fields="id,name,parents").execute()
 
 
+def verify_before_delete(service, folder_id, uploaded, path, mode):
+    if not uploaded:
+        raise ValueError("Missing upload ID")
+    remote = service.files().get(fileId=uploaded, fields="sha256Checksum").execute()
+    with open(path, "rb") as src:
+        if digest(src) != remote.get("sha256Checksum"):
+            raise ValueError("Upload checksum mismatch")
+    hashes = read_ultra(path) if mode == "ultra" else tar_hashes(path)
+    current = list_files(service, folder_id, strict=True)
+    if (
+        not hashes
+        or len(current) != len(hashes)
+        or hashes != {f["relative_path"]: f["sha256Checksum"] for f in current}
+    ):
+        raise ValueError("Archive does not match current Drive contents")
+
+
 def main():
+    if sys.argv[1:2] in (["verify"], ["extract"]):
+        cmd = argparse.ArgumentParser(prog="gdarch " + sys.argv[1])
+        cmd.add_argument("archive")
+        if sys.argv[1] == "extract":
+            cmd.add_argument("-o", "--output")
+        opts = cmd.parse_args(sys.argv[2:])
+        dest = (opts.output or opts.archive + ".restored") if sys.argv[1] == "extract" else None
+        try:
+            hashes = read_ultra(opts.archive, dest)
+        except Exception as exc:
+            cmd.error(str(exc))
+        print(f"Verified {len(hashes)} files")
+        return
+
     parser = argparse.ArgumentParser(
         description="Archive a specified Google Drive folder and replace it with the archive."
     )
@@ -335,6 +427,12 @@ def main():
         "downloaded nor stored; disable it only if your extraction tool "
         "cannot handle hard links.",
     )
+    parser.add_argument(
+        "--compression",
+        choices=("standard", "max", "ultra"),
+        default="standard",
+        help="standard/max produce tar.xz, ultra produces GDA. Use gdarch verify ARCHIVE or gdarch extract ARCHIVE for GDA.",
+    )
     args = parser.parse_args()
 
     if str(args.max_dict_size_mib).lower() == "auto":
@@ -371,38 +469,41 @@ def main():
         sys.exit(1)
     parent_id = parent_ids[0]
 
-    archive_name = args.archive_name if args.archive_name else f"{folder_name}.tar.xz"
+    suffix = ".gda" if args.compression == "ultra" else ".tar.xz"
+    archive_name = args.archive_name or folder_name + suffix
+    if args.compression == "ultra" and not archive_name.endswith(".gda"):
+        parser.error("ultra archives must use .gda")
     print("Archive file name:", archive_name)
+    with tempfile.TemporaryDirectory() as temp_dir:
+        archive_path = os.path.join(temp_dir, "archive" + suffix)
+        print("Creating archive at temporary location:", archive_path)
 
-    # Create archive in a temporary directory
-    temp_dir = tempfile.mkdtemp()
-    archive_path = os.path.join(temp_dir, archive_name)
-    print("Creating archive at temporary location:", archive_path)
+        if not create_archive(
+            service,
+            creds,
+            args.folder_id,
+            archive_path,
+            max_dict_size=max_dict_size,
+            deduplicate=not args.no_dedup,
+            compression=args.compression,
+            strict=args.delete_folder,
+        ):
+            print("Failed to create archive.")
+            sys.exit(1)
 
-    if not create_archive(
-        service,
-        creds,
-        args.folder_id,
-        archive_path,
-        max_dict_size=max_dict_size,
-        deduplicate=not args.no_dedup,
-    ):
-        print("Failed to create archive.")
-        shutil.rmtree(temp_dir)
-        sys.exit(1)
+        print("Archive created successfully. Starting upload...")
+        archive_file_id = upload_file(service, archive_path, archive_name, parent_id)
+        print("Upload complete. Archive file ID:", archive_file_id)
 
-    print("Archive created successfully. Starting upload...")
-    archive_file_id = upload_file(service, archive_path, archive_name, parent_id)
-    print("Upload complete. Archive file ID:", archive_file_id)
+        if args.delete_folder:
+            verify_before_delete(
+                service, args.folder_id, archive_file_id, archive_path, args.compression
+            )
+            print("Deleting original folder as specified...")
+            delete_file_or_folder(service, args.folder_id)
+        else:
+            print("Original folder retained (option --delete-folder not specified).")
 
-    if args.delete_folder:
-        print("Deleting original folder as specified...")
-        delete_file_or_folder(service, args.folder_id)
-    else:
-        print("Original folder retained (option --delete-folder not specified).")
-
-    # Clean up temporary directory
-    shutil.rmtree(temp_dir)
     print("Operation completed successfully. Enjoy your productive day!")
 
 

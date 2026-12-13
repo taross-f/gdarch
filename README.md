@@ -32,7 +32,7 @@ This way, you can keep your important data while significantly reducing storage 
 - Uploads the archive to the parent folder
 - Optionally deletes the original folder
 
-The archive is a plain `tar.xz`: `tar -xJf archive.tar.xz` restores everything,
+The default archive is a plain `tar.xz`: `tar -xJf archive.tar.xz` restores everything,
 hard links included, with no need for gdarch.
 
 ## Installation
@@ -83,6 +83,51 @@ gdarch --folder-id <TARGET_FOLDER_ID> --credentials credentials.json --max-dict-
 # Keep every duplicate as its own copy (no tar hard links)
 gdarch --folder-id <TARGET_FOLDER_ID> --credentials credentials.json --no-dedup
 ```
+
+### Compression modes
+
+| Mode | Output | Trade-off |
+| --- | --- | --- |
+| `standard` (default) | tar.xz | Streams downloads. Groups numbered variants by basename within each extension. |
+| `max` | tar.xz | Downloads once, then tries four encodes including standard, a similarity order and two context settings. Keeps the smallest result. |
+| `ultra` (experimental) | .gda | Finds repeated chunks across file versions. Selects raw, XZ or bzip2 for each unique chunk. Requires gdarch for recovery. |
+
+```bash
+gdarch --folder-id ID --credentials credentials.json --compression max
+gdarch --folder-id ID --credentials credentials.json --compression ultra --archive-name backup.gda
+gdarch verify backup.gda
+gdarch extract backup.gda -o restored
+```
+
+Both opt-in modes stage unique downloads on temporary disk and verify restored SHA-256
+hashes before upload. Allow room for the downloads plus two archives for max, or the
+archive and largest restored file for ultra. Max groups files by a minimum block
+hash from the first 128 KiB. Ultra can be larger than max, especially for many small
+files. Its Gear hash selects boundaries between 32 KiB and 1 MiB. The dictionary
+cap applies per chunk. `--no-dedup` disables both file and chunk reuse.
+
+GDA v1 stores a JSON manifest and chunks in ZIP. The manifest maps each original
+path to ordered chunk IDs, a transform and an original SHA-256. A chunk starts
+with R (raw), X (XZ) or B (bzip2). Use gdarch to restore the original files.
+Extraction requires a new directory (default `ARCHIVE.restored`) and publishes it
+only after all checks pass. Only open trusted archives. Hashes check integrity,
+not authorship.
+
+Ultra tries reversible transforms for JPEG and ZIP/Office files up to 32 MiB.
+It keeps a transform only after a byte-exact round trip and smaller encoded chunk
+payload. JPEG XL requires optional libjxl tools (cjxl and djxl on PATH for creation,
+djxl for recovery of converted photos). ZIP conversion is limited to archives
+that Python can rebuild exactly using default Deflate. Keep the same Python/zlib
+environment for recovery because encoder differences can break reproduction.
+Keep independent backups when using this experimental format.
+
+With `--delete-folder`, all modes require complete listings, SHA-256 for every
+source file, a matching uploaded archive hash and an exact match between restored
+paths/hashes and a fresh Drive listing. Unsupported native items, empty subfolders,
+ambiguous file paths or failed downloads stop deletion. This covers file contents
+and paths only. Permissions, revision history and other Drive metadata are not
+archived. Pause writes during the operation because Drive listing and deletion are
+separate operations.
 
 ### Options
 
