@@ -625,7 +625,9 @@ def test_main_delete_folder(
 
     test_args = ["--folder-id", "test123", "--credentials", "c.json", "--delete-folder"]
     with patch("sys.argv", ["gdarch"] + test_args):
-        main()
+        with patch("gdarch.cli.verify_before_delete") as verify:
+            main()
+        verify.assert_called_once()
 
     mock_delete.assert_called_once_with(mock_service, "test123")
 
